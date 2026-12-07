@@ -197,8 +197,12 @@ def _scorer_layout(config: Path, argv: list[str]) -> tuple[object, dict[str, obj
         ValueError: qda-kl would refuse the config or an override.
     """
     from qda_kl.config import ScoreConfig  # the evaluator's own parser: one reading of a config
+    from qda_kl.fakequant import FakeQuantScorer
 
     scorer = ScoreConfig.from_yaml(config.read_text(), _overrides(argv)).scorer
+    if isinstance(scorer, FakeQuantScorer):
+        # FakeQuantScorer runs in-process (PyTorch streaming / device_map), not via vLLM tp/serve_args.
+        return 1, {}
     d = scorer.model_dump()
     return d.get("tp"), dict(d.get("serve_args") or {})
 
@@ -289,7 +293,10 @@ def job_config(host: JudgeHost, e: Entry, out_dir: Path) -> Path:
         if host.cfg.engine == "llama.cpp" and (snapshot := host.cfg.anchor or host.cfg.model):
             cfg["snapshot"] = str(snapshot)  # what the .gguf was converted from; else the reference's model
         layout = host.cfg.kl_layout
-        cfg["scorer"] = {"topk": {"tp": layout.tp, "serve_args": dict(layout.serve_args)}}
+        if host.cfg.kl_scorer == "fakequant":
+            cfg["scorer"] = {"fakequant": {}}
+        else:
+            cfg["scorer"] = {"topk": {"tp": layout.tp, "serve_args": dict(layout.serve_args)}}
     path.touch(mode=0o600, exist_ok=True)
     path.chmod(0o600)
     path.write_text(json.dumps(cfg, indent=2) + "\n")

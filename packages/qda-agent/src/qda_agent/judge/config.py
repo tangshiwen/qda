@@ -466,6 +466,7 @@ class JudgeSettings(Strict):
         ]
     )
     kl_moe_factor: float = Field(default=3.0, ge=1)
+    kl_scorer: Literal["topk", "fakequant"] = "topk"
     kl_layout: KLLayout = Field(default_factory=KLLayout)
     kl_load_s_per_gib: float = Field(default=7.5, ge=0)
     kl_score_s: float = Field(default=60.0, gt=0)

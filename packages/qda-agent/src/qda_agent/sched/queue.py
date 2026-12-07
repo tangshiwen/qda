@@ -485,6 +485,7 @@ class Scheduler:
 
     def _save(self, job: Job) -> None:
         p = self.dir / job.id / "job.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".tmp")
         tmp.write_text(job.model_dump_json(indent=1))
         tmp.replace(p)

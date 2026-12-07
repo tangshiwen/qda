@@ -433,6 +433,7 @@ class Rotate(Step):
     residual: bool = True
     value_heads: bool = True
     seed: int = 0
+    block_size: int = Field(128, exclude_if=lambda v: v == 128)
     when: Literal["always", "accepted"] = Field("always", exclude_if=lambda v: v == "always")
     #: R1 rewrites the declared writers and blocks outside the text model along with the stream
     carries_stream: ClassVar[bool] = True
@@ -478,6 +479,17 @@ class Rotate(Step):
                 )
         if graph.extra.get("tied"):
             raise Refused("rotate: tied input/output embeddings; untie them first")
+        if graph.adapter == "deepseek_v4":
+            # DeepSeek-V4 / DeepSeek-V4-Flash uses dedicated block-diagonal R1 rotation (`_rotate_dsv4`)
+            # covering hyper-connections (`hc_*_fn`) and unloaded `mtp.*` / DSpark blocks + correction matrices.
+            unloaded = graph.extra.get("unloaded") or ()
+            non_mtp = [n for n in unloaded if not n.startswith("mtp.")]
+            if non_mtp:
+                roots = sorted({n.split(".")[0] for n in non_mtp})
+                raise Refused(
+                    f"rotate: DeepSeek-V4 rotation handles unloaded mtp.* blocks, not {', '.join(roots)}"
+                )
+            return
         stream = graph.extra.get("stream") or {}
         declared = stream.get("writers") or {}
         blocks = stream.get("blocks") or {}
@@ -577,6 +589,11 @@ class Rotate(Step):
                 run.info["value_heads_skipped"] = skipped
 
     def _r1(self, model: nn.Module, graph: ModelGraph, run: Any) -> None:
+        if graph.adapter == "deepseek_v4":
+            from ._rotate_dsv4 import apply_dsv4_r1
+
+            apply_dsv4_r1(model, graph, run, seed=self.seed, block_size=self.block_size)
+            return
         readers = graph.extra["readers"]
         reading = {r for rs in readers.values() for r in rs}  # modules the residual reaches on their input
         emb = cast(torch.Tensor, model.get_submodule(graph.embed).weight)

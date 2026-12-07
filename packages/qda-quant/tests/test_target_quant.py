@@ -23,7 +23,11 @@ def test_every_preset_has_a_plan(name, kind):
     plan = target.plan(PRESETS[name], kind)
     assert plan.kernel
     assert plan.zero_point == (not PRESETS[name].symmetric)
-    assert plan.act_dtype == {"fp8_token": "fp8_e4m3", "nvfp4_block": "nvfp4"}.get(PRESETS[name].act, "bf16")
+    assert plan.act_dtype == {
+        "fp8_token": "fp8_e4m3",
+        "int8_token": "int8",
+        "nvfp4_block": "nvfp4",
+    }.get(PRESETS[name].act, "bf16")
 
 
 def test_refusals_say_why():

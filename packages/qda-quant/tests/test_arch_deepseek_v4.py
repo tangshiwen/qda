@@ -109,3 +109,46 @@ def test_deepseek_v4_serving_normalization_preserves_rope_and_refuses_hash_reord
     actual, actual_scale = _compute_yarn_parameters(served, torch.device("cpu"), layer_type="compress")
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert actual_scale == expected_scale
+
+
+def test_deepseek_v4_native_config_export_preserves_anchor_fields():
+    """Native DeepSeek-V4 configs must not expand HF defaults or truncate compress_ratios."""
+    from qda_agent.judge.checks.model_files import _config_difference
+    from qda_quant.arch.adapters.deepseek_v4 import DEEPSEEK_V4
+
+    native = {
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "model_type": "deepseek_v4",
+        "hidden_size": 4096,
+        "head_dim": 512,
+        "qk_rope_head_dim": 64,
+        "num_hidden_layers": 43,
+        "num_hash_layers": 3,
+        "num_nextn_predict_layers": 1,
+        "rope_theta": 10000,
+        "compress_rope_theta": 160000,
+        "rope_scaling": {
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "factor": 16,
+            "original_max_position_embeddings": 65536,
+            "type": "yarn",
+        },
+        "topk_method": "noaux_tc",
+        "compress_ratios": [0, 0, 4, 128] + [4, 128] * 19 + [4, 0, 0, 0],
+        "quantization_config": {"quant_method": "fp8"},
+    }
+    exported = DEEPSEEK_V4.export_config(native)
+    assert exported == native
+    assert len(exported["compress_ratios"]) == 46
+    assert "chunk_size_feed_forward" not in exported
+    assert _config_difference(exported, native) is None
+
+    # Real architectural / schedule / RoPE mutations must still be rejected.
+    mutated = {**exported, "compress_ratios": exported["compress_ratios"][:43]}
+    assert _config_difference(mutated, native) == "compress_ratios"
+    mutated_rope = {**exported, "rope_theta": 50000}
+    assert _config_difference(mutated_rope, native) == "rope_theta"
+    mutated_extra = {**exported, "chunk_size_feed_forward": 0}
+    assert _config_difference(mutated_extra, native) == "chunk_size_feed_forward is only on one side"
+

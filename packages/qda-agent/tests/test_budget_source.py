@@ -54,7 +54,7 @@ def config_of(tmp_path, monkeypatch, **kw) -> dict:
 
 
 def test_a_number_is_the_budget_and_each_row_has_a_default(tmp_path, monkeypatch):
-    assert B.DEFAULT_BPW == {"w4a16": 4.4, "w4a8": 4.4, "w3a16": 3.4, "w4a4": 4.8}
+    assert B.DEFAULT_BPW == {"w4a16": 4.4, "w4a8": 4.4, "w4a8i": 4.4, "w3a16": 3.4, "w4a4": 4.8}
     assert config_of(tmp_path / "default", monkeypatch)["budget_bpw"] == 4.4
     judge = config_of(tmp_path / "n", monkeypatch, budget_bpw="4.2")
     assert judge["budget_bpw"] == 4.2 and "head_lease" not in judge  # off by default below W4A4

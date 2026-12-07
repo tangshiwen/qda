@@ -185,10 +185,34 @@ def _coded(
     return out
 
 
+def is_dsv4_streaming_rotate(plan: Plan) -> Any | None:
+    """Return the `Rotate` step when `plan` is a DeepSeek-V4 rotation runnable under `disk`.
+
+    DeepSeek-V4 has no exact R2 value-head rotation (in-memory `Rotate._r2` skips it), so default
+    `rotate: {}` (`residual=True, value_heads=True`) executes the same streaming block-diagonal R1
+    rotation as `rotate: {value_heads: false}`.
+    """
+    if plan.graph.adapter != "deepseek_v4":
+        return None
+    model_steps = [s for k, ss in plan.segments if k == "model" for s in ss]
+    if len(model_steps) != 1:
+        return None
+    step = model_steps[0]
+    if getattr(step, "name", None) != "rotate":
+        return None
+    if not getattr(step, "residual", False):
+        return None
+    # Require `rotate` to be the very first segment before a single `layers` segment.
+    if [k for k, _ in plan.segments] != ["model", "layers"]:
+        return None
+    return step
+
+
 class Disk(Stream):
     """The model on the meta device; each layer read from the checkpoint for its turn and dropped after it.
 
-    Refuses what needs the whole model at once: model steps (and so a second layer pass), a verified graph and
+    Refuses what needs the whole model at once: model steps (except DeepSeek-V4 block-diagonal R1 rotation,
+    which rotates each layer on-the-fly in `place()` and outer/MTP tensors from disk), a verified graph and
     staged builds. Native encodings are checked per weight through the source codecs before loading.
     """
 
@@ -199,6 +223,9 @@ class Disk(Stream):
 
     def __init__(self) -> None:
         self._readers: weakref.WeakKeyDictionary[torch.nn.Module, _Reader] = weakref.WeakKeyDictionary()
+        self._dsv4_rot: weakref.WeakKeyDictionary[torch.nn.Module, tuple[Any, int]] = (
+            weakref.WeakKeyDictionary()
+        )
 
     def layer_bytes(self, plan: Plan, lg: LayerGraph, loaded: int) -> int:
         """Exclude lookup parameters held in host mmap; their selected rows alone reach the card."""
@@ -207,7 +234,7 @@ class Disk(Stream):
     def check(self, plan: Plan) -> None:  # noqa: D102
         why = "residency disk keeps one layer in memory at a time"
         kinds = [k for k, _ in plan.segments]
-        if "model" in kinds:
+        if "model" in kinds and is_dsv4_streaming_rotate(plan) is None:
             steps = [s.name for k, ss in plan.segments if k == "model" for s in ss]
             raise Refused(
                 f"{why}; model steps {steps} need the whole model (and split the layer steps into passes)"
@@ -250,8 +277,25 @@ class Disk(Stream):
         )
         _drop(m)  # the model at rest, including buffers, is meta
         self._readers[m] = reader
+        rot_info: tuple[Any, int] | None = None
+        if (rot_step := is_dsv4_streaming_rotate(job.plan)) is not None:
+            from ..arch.derive import text_config
+            from ..steps._rotate_dsv4 import build_block_rotation
+
+            cfg = text_config(m)
+            rot = build_block_rotation(
+                int(cfg.hidden_size),
+                block_size=int(getattr(rot_step, "block_size", 128)),
+                seed=int(rot_step.seed),
+                random_signs=True,
+            )
+            rot_info = (rot, int(getattr(cfg, "hc_mult", 4)))
+            self._dsv4_rot[m] = rot_info
         for name in layers:
-            self._readers[m.get_submodule(name)] = reader
+            sub = m.get_submodule(name)
+            self._readers[sub] = reader
+            if rot_info is not None:
+                self._dsv4_rot[sub] = rot_info
         return m
 
     def place(self, layer: torch.nn.Module, lg: LayerGraph, device: torch.device) -> None:  # noqa: D102
@@ -259,6 +303,13 @@ class Disk(Stream):
         reader.load(lg.module, device)
         reader.restore(layer, lg.module, device)
         _loaded(layer, lg.module)
+        if (rot_info := self._dsv4_rot.get(layer)) is not None:
+            from ..steps._rotate_dsv4 import rotate_dsv4_layer
+
+            rot, hc_mult = rot_info
+            rotate_dsv4_layer(layer, rot, hc_mult)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
     def release(self, layer: torch.nn.Module) -> None:  # noqa: D102
         _drop(layer)
@@ -273,6 +324,11 @@ class Disk(Stream):
         with recorders(model, graph, {}):  # the layers are recorders: only the non-layer modules are seen
             reader.restore(model, "", device)
             _loaded(model, "the non-layer modules")
+            if (rot_info := self._dsv4_rot.get(model)) is not None:
+                from ..steps._rotate_dsv4 import rotate_dsv4_outer
+
+                rot, hc_mult = rot_info
+                rotate_dsv4_outer(model, graph, rot, hc_mult)
         try:
             yield
         finally:

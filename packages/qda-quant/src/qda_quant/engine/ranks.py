@@ -212,10 +212,29 @@ def _run_ranks(
             f"{n_batches} calibration batches for {len(devs)} cards: every card needs one; "
             "lower batch_size, add calibration samples, or use fewer cards"
         )
-    with tempfile.TemporaryDirectory(
-        prefix="qda-", dir="/dev/shm" if Path("/dev/shm").is_dir() else None
-    ) as tmp:
-        if any(k == "model" for k, _ in plan.segments):
+    tmp_parent: str | None = os.environ.get("QDA_TMPDIR") or None
+    if tmp_parent is None:
+        # Only use /dev/shm when the whole model fits with comfortable headroom; large models
+        # (e.g. 530 GiB DeepSeek-V4) would otherwise consume both RAM (model) + tmpfs (saved copy) and OOM.
+        shm = Path("/dev/shm")
+        if shm.is_dir():
+            import shutil
+
+            free_shm = shutil.disk_usage(shm).free
+            model_gib = getattr(plan.residency, "model_gib", 0.0) or 0.0
+            model_bytes = int(model_gib * (1 << 30))
+            if model_bytes > 0 and free_shm > model_bytes * 2:
+                tmp_parent = str(shm)
+    if tmp_parent is None:
+        # Fall back beside out_dir (same fast NVMe volume) if available, else system temp.
+        out_parent = Path(job.out_dir).resolve().parent
+        if out_parent.is_dir():
+            tmp_parent = str(out_parent)
+    from .disk import is_dsv4_streaming_rotate
+
+    streaming_dsv4_rot = plan.store.name == "disk" and is_dsv4_streaming_rotate(plan) is not None
+    with tempfile.TemporaryDirectory(prefix="qda-", dir=tmp_parent) as tmp:
+        if any(k == "model" for k, _ in plan.segments) and not streaming_dsv4_rot:
             # model steps run once, here, before the ranks get the job; ranks load the result,
             # re-apply nothing
             with default_attention():

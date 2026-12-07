@@ -149,9 +149,19 @@ SANDBOX = Permission(
 )
 
 
+#: Unfenced permission for `sandbox: {name: none}`: leaves `Fence.open == True` so backends without native
+#: sandboxing (such as `dsh`) do not require Linux Landlock when sandboxing is explicitly disabled.
+UNFENCED = Permission(
+    local=PermissionKind.ALL,
+    user=PermissionKind.ALL,
+    system=PermissionKind.ALL,
+    online=PermissionKind.ALL,
+)
+
+
 def permission(iso: Sandbox) -> Permission:
     """The permission the worker's sessions run under."""
-    return Permission() if iso.name == "none" else SANDBOX
+    return UNFENCED if iso.name == "none" else SANDBOX
 
 
 def env_spec(iso: Sandbox, workdir: Path) -> str:

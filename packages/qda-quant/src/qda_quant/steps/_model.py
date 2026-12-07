@@ -37,6 +37,10 @@ def check_stream_steps(graph: ModelGraph, steps: Sequence[object]) -> None:
     roots: list[str] = sorted({*(stream.get("writers") or {}), *(stream.get("blocks") or {})})
     outside = list(graph.extra.get("outside") or ())
     unloaded = list(graph.extra.get("unloaded") or ())
+    if graph.adapter == "deepseek_v4":
+        # DeepSeek-V4's dedicated R1 rotation (`_rotate_dsv4`) carries unloaded `mtp.*` blocks
+        # (including DSpark `main_proj` + synthesized correction matrices) into the rotated basis.
+        unloaded = [n for n in unloaded if not n.startswith("mtp.")]
     loose = [root for root in outside if root not in roots]
     loose += [n for n in unloaded if not any(n == root or n.startswith(root + ".") for root in roots)]
     carrier: str | None = None

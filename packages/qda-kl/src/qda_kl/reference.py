@@ -552,13 +552,16 @@ def build_many(
                     ids = tok(p.text, add_special_tokens=True)["input_ids"][:max_text_tokens]
                     todo.append((p, None, Item(p.id, list(ids), 1), None))
                     continue
-                ids = tok.apply_chat_template(
-                    [{"role": "user", "content": p.prompt}],
-                    add_generation_prompt=True,
-                    tokenize=True,
-                    **(chat_template_kwargs or {}),
-                )
-                ids = list(ids["input_ids"] if hasattr(ids, "keys") else ids)
+                if getattr(tok, "chat_template", None) is not None:
+                    ids = tok.apply_chat_template(
+                        [{"role": "user", "content": p.prompt}],
+                        add_generation_prompt=True,
+                        tokenize=True,
+                        **(chat_template_kwargs or {}),
+                    )
+                    ids = list(ids["input_ids"] if hasattr(ids, "keys") else ids)
+                else:
+                    ids = list(tok(p.prompt, add_special_tokens=True)["input_ids"])
                 jobs += [(p, d, ids) for d in range(answers)]
             caps = []
             for p, _, ids in jobs:
@@ -722,7 +725,7 @@ def prompt_token_counts(
     for p in items:
         if p.text is not None:
             n = min(len(tok(p.text, add_special_tokens=True)["input_ids"]), max_text_tokens)
-        else:
+        elif getattr(tok, "chat_template", None) is not None:
             ids = tok.apply_chat_template(
                 [{"role": "user", "content": p.prompt}],
                 add_generation_prompt=True,
@@ -730,6 +733,8 @@ def prompt_token_counts(
                 **(chat_template_kwargs or {}),
             )
             n = len(ids["input_ids"] if hasattr(ids, "keys") else ids)
+        else:
+            n = len(tok(p.prompt, add_special_tokens=True)["input_ids"])
         counts.append((p.id, n))
     return counts
 
@@ -769,3 +774,137 @@ def over_context_line(build: dict[str, Any]) -> str | None:
         f"{name}: {rows - len(lost)} of {rows} rows kept, {len(lost)} over the model's "
         f"{build.get('context')}-token context"
     )
+
+
+def build_torch(
+    model: str,
+    prompts: str | Path,
+    out: str | Path,
+    *,
+    max_text_tokens: int = 1024,
+    k: int = TOPK,
+    chat_template_kwargs: dict | None = None,
+    subsets: dict[str, list[str]] | None = None,
+    dtype: str = "bfloat16",
+    device: str = "cuda:0",
+    max_prompts: int | None = None,
+) -> Manifest:
+    """Build a reference by teacher-forcing prompts in PyTorch (layer-streaming from disk).
+
+    Bypasses vLLM for architectures/cards where vLLM cannot run the model (e.g. DeepSeek-V4 on A100 SM80).
+    Each prompt/text is encoded into token ids (truncated to ``max_text_tokens``) and teacher-forced with
+    ``start=1`` so every position from token 1 onward is scored.
+    """
+    import sys
+
+    import torch
+    from transformers import AutoTokenizer
+
+    from qda_kl.store import _taken
+    from qda_kl.torch_stream import stream_teacher_force
+    from qda_kl.topk import CHUNK, anchor_topk, chunks, log_softmax
+
+    out_path = Path(out)
+    if os.path.lexists(out_path):
+        raise _taken(out_path)
+    src = Path(model)
+    if not src.is_dir():
+        raise Refused(f"{model}: torch reference backend requires a local checkpoint directory")
+
+    torch_dtype = getattr(torch, dtype, None)
+    if not isinstance(torch_dtype, torch.dtype):
+        raise Refused(f"torch reference dtype {dtype!r}: not a torch.dtype")
+
+    t0 = time.time()
+    items = read_prompts(prompts)
+    if max_prompts is not None and max_prompts > 0:
+        items = items[:max_prompts]
+    tok = AutoTokenizer.from_pretrained(model)
+
+    todo: list[tuple[Prompt, list[int], int]] = []
+    for p in items:
+        if p.text is not None:
+            ids = list(tok(p.text, add_special_tokens=True)["input_ids"][:max_text_tokens])
+        elif getattr(tok, "chat_template", None) is not None:
+            raw = tok.apply_chat_template(
+                [{"role": "user", "content": p.prompt}],
+                add_generation_prompt=True,
+                tokenize=True,
+                **(chat_template_kwargs or {}),
+            )
+            ids = list(raw["input_ids"] if hasattr(raw, "keys") else raw)[:max_text_tokens]
+        else:
+            ids = list(tok(p.prompt, add_special_tokens=True)["input_ids"][:max_text_tokens])
+        if len(ids) < 2:
+            continue
+        todo.append((p, ids, 1))
+
+    topks: dict[str, TopK] = {}
+
+    def _collect(seq_id: str, pred_logits: torch.Tensor) -> None:
+        parts: list[TopK] = []
+        for sl in chunks(pred_logits.shape[0], CHUNK):
+            lp = log_softmax(pred_logits[sl])
+            tk = anchor_topk(lp, k=k)
+            parts.append(TopK(tk.topv.cpu(), tk.topi.cpu(), tk.log_rest.cpu()))
+        topks[seq_id] = TopK(
+            torch.cat([x.topv for x in parts], dim=0),
+            torch.cat([x.topi for x in parts], dim=0),
+            torch.cat([x.log_rest for x in parts], dim=0),
+        )
+
+    def _log(msg: str) -> None:
+        print(f"qda-kl: {msg}", file=sys.stderr, flush=True)
+
+    t_tf = time.time()
+    meta = stream_teacher_force(
+        src,
+        [(p.id, ids, start) for p, ids, start in todo],
+        dtype=torch_dtype,
+        device=device,
+        on_logits=_collect,
+        log=_log,
+    )
+    tf_s = time.time() - t_tf
+
+    with staged_tokenizer(out_path, "anchor") as anchor:
+        tokenizer = tokenizer_identity(model, anchor, revision=None)
+        w = ReferenceWriter(
+            out_path,
+            k=k,
+            vocab=meta["vocab"],
+            subsets=dict(subsets or {}),
+            tokenizer=anchor if tokenizer["dir"] else None,
+            model={
+                **model_identity(model, None, hub=False),
+                "dtype": meta["dtype"],
+                "engine": f"torch {torch.__version__} (stream)",
+                "tokenizer": tokenizer,
+            },
+            build={
+                "prompts": str(prompts),
+                "prompts_sha256": hashlib.sha256(Path(prompts).read_bytes()).hexdigest(),
+                "backend": "torch",
+                "answers": 0,
+                "max_text_tokens": max_text_tokens,
+                "chat_template_kwargs": chat_template_kwargs or {},
+                "versions": versions(),
+                "seconds": {
+                    "teacher_force": round(tf_s, 1),
+                    "total": round(time.time() - t0, 1),
+                },
+            },
+        )
+        for p, ids, start in todo:
+            w.add(
+                p.id,
+                p.domain,
+                ids,
+                start,
+                topks[p.id],
+                group=p.group,
+                split=p.split,
+                kind="text" if p.text is not None else "answer",
+                finish=None,
+            )
+        return w.close()

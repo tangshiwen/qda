@@ -118,6 +118,34 @@ def main(argv: list[str] | None = None) -> int:
         '\'{"prompts": FILE, "out": DIR, "subsets": {"NAME": IDS_FILE}}\' (subsets optional; with --cache, '
         'a group without "out" only warms the cache)',
     )
+    r.add_argument(
+        "--backend",
+        choices=("vllm", "torch"),
+        default="vllm",
+        help="reference engine backend: vllm (default) or torch (layer-streaming PyTorch teacher-forcing)",
+    )
+    r.add_argument(
+        "--max-text-tokens",
+        type=int,
+        default=1024,
+        help="max tokens per sequence for --backend torch (default 1024)",
+    )
+    r.add_argument(
+        "--max-prompts",
+        type=int,
+        default=None,
+        help="optional cap on prompt count for --backend torch",
+    )
+    r.add_argument(
+        "--dtype",
+        default="bfloat16",
+        help="PyTorch compute dtype for --backend torch (default bfloat16)",
+    )
+    r.add_argument(
+        "--device",
+        default="cuda:0",
+        help="PyTorch device for --backend torch (default cuda:0)",
+    )
     s = sub.add_parser("score", help="score a checkpoint against a reference")
     s.add_argument("config", type=Path, help="a config YAML (CONFIG.yaml)")
     s.add_argument("--set", action="append", default=[], metavar="K=V", help="config override")
@@ -139,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.verb == "gencheck":
         return _gencheck_config(a.config, a.set)
     if a.verb == "ref":
-        from qda_kl.reference import Group, build, build_many, over_context_line, sampling_note
+        from qda_kl.reference import Group, build, build_many, build_torch, over_context_line, sampling_note
 
         try:
             subsets = read_subsets(a.subset)
@@ -147,32 +175,50 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as why:
             return refuse(str(why))
         try:
-            settings = {
-                "answers": a.answers,
-                "seed": a.seed,
-                "max_tokens": a.max_tokens,
-                "k": a.top_k,
-                "tp": a.tp,
-                "chat_template_kwargs": a.chat_template_kwargs,
-                "sampling": a.sampling,
-                **engine_parameters(a),
-            }
-            if a.cache:  # one cache entry per group, the missing ones built in one engine load
-                from qda_kl import refcache
-                from qda_kl.store import Manifest
-
-                targets, _ = refcache.cached_many(
-                    a.model, groups, {**settings, "subsets": subsets or None}, log=_stderr
-                )
-                manifests = [Manifest.model_validate_json((t / "manifest.json").read_text()) for t in targets]
-            elif len(groups) == 1:
-                targets = [a.out]
-                manifests = [build(a.model, a.prompts, a.out, **settings, subsets=subsets or None)]
-            else:
+            if a.backend == "torch":
                 targets = [g.out for g in groups]
-                manifests = build_many(a.model, groups, **settings)
-            if (note := sampling_note(a.model, a.sampling)) is not None:  # the first line: where it came from
-                print(note)
+                manifests = [
+                    build_torch(
+                        a.model,
+                        g.prompts,
+                        g.out,
+                        max_text_tokens=a.max_text_tokens,
+                        k=a.top_k,
+                        chat_template_kwargs=a.chat_template_kwargs,
+                        subsets=g.subsets,
+                        dtype=a.dtype,
+                        device=a.device,
+                        max_prompts=a.max_prompts,
+                    )
+                    for g in groups
+                ]
+            else:
+                settings = {
+                    "answers": a.answers,
+                    "seed": a.seed,
+                    "max_tokens": a.max_tokens,
+                    "k": a.top_k,
+                    "tp": a.tp,
+                    "chat_template_kwargs": a.chat_template_kwargs,
+                    "sampling": a.sampling,
+                    **engine_parameters(a),
+                }
+                if a.cache:  # one cache entry per group, the missing ones built in one engine load
+                    from qda_kl import refcache
+                    from qda_kl.store import Manifest
+
+                    targets, _ = refcache.cached_many(
+                        a.model, groups, {**settings, "subsets": subsets or None}, log=_stderr
+                    )
+                    manifests = [Manifest.model_validate_json((t / "manifest.json").read_text()) for t in targets]
+                elif len(groups) == 1:
+                    targets = [a.out]
+                    manifests = [build(a.model, a.prompts, a.out, **settings, subsets=subsets or None)]
+                else:
+                    targets = [g.out for g in groups]
+                    manifests = build_many(a.model, groups, **settings)
+                if (note := sampling_note(a.model, a.sampling)) is not None:  # the first line: where it came from
+                    print(note)
         except Refused as why:
             return refuse(str(why), why.fix or None, code=why.code)
         except ValidationError as why:

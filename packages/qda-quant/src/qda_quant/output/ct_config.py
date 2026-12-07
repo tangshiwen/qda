@@ -122,7 +122,7 @@ class _CheckpointConfig:
             }
             # A module the graph's adapter gives a second runtime name (a spec-decode draft's layers)
             # is built and matched under that name, whatever the checkpoint calls it.
-            | set(self.graph.extra.get("draft_ignore", ()))
+            | self._draft_ignore()
             | {
                 alias
                 for name, aliases in self.graph.extra.get("serve_ignore", {}).items()
@@ -212,7 +212,22 @@ class _CheckpointConfig:
                             for names in self.config_names.values()
                         )
             result.append((sorted(targets), f))
+        mtp_q = getattr(self, "mtp_quantized", None)
+        if mtp_q:
+            from .mtp_quant import mtp_override_targets
+
+            result.extend(mtp_override_targets(mtp_q, self.fmt, len(self.graph.layers)))
         return result
+
+    def _draft_ignore(self) -> set[str]:
+        raw = set(self.graph.extra.get("draft_ignore", ()))
+        mtp_q = getattr(self, "mtp_quantized", None)
+        if not mtp_q:
+            return raw
+        from .mtp_quant import filter_mtp_draft_ignore
+
+        all_mtp = {m for _, mods in mtp_q.values() for m in mods}
+        return filter_mtp_draft_ignore(raw, all_mtp, len(self.graph.layers))
 
     def _implied_v_proj(self) -> dict[str, str]:
         """Stored attention module -> the ``v_proj`` its fused unit serves in place of, for a layer with no v.
@@ -372,9 +387,6 @@ def ct_quantization_config(
             ``format_overrides`` store apart from the body; they follow ``group_0`` so a non-regex fallback
             still finds the body group first.
     """
-    if any(x.act == "int8_token" for x in (f, *(of for _, of in overrides or ()))):
-        # Written as pack-quantized with no activations, vLLM would bind another kernel than the plan's.
-        raise Refused(f"{f.name}: this exporter cannot yet write INT8 activations (int-quantized)")
     groups = {"group_0": {"targets": ["Linear"], "weights": _ct_weights(f, static),
                           "input_activations": _ct_acts(f), "output_activations": None,
                           "format": _ct_format(f)}}  # fmt: skip
@@ -493,6 +505,8 @@ def _ct_format(f: Format) -> str:
         return "nvfp4-pack-quantized"
     if f.weight_type == "fp8":
         return "float-quantized"
+    if f.act == "int8_token" and f.weight_bits == 8:
+        return "int-quantized"
     return "pack-quantized"
 
 
@@ -500,6 +514,10 @@ def _ct_acts(f: Format) -> dict | None:
     """compressed-tensors QuantizationArgs (as a dict) of `f`'s input activations, or None for bf16."""
     if f.act == "fp8_token":
         return {"num_bits": 8, "type": "float", "symmetric": True, "strategy": "token", "dynamic": True,
+                "group_size": None, "observer": None, "actorder": None, "block_structure": None,
+                "observer_kwargs": {}}  # fmt: skip
+    if f.act == "int8_token":
+        return {"num_bits": 8, "type": "int", "symmetric": True, "strategy": "token", "dynamic": True,
                 "group_size": None, "observer": None, "actorder": None, "block_structure": None,
                 "observer_kwargs": {}}  # fmt: skip
     if f.act == "nvfp4_block":

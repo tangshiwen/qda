@@ -190,6 +190,29 @@ class GroupStats:
             self.H = self._acc(self.H, xp, w)
             self.weighted |= w is not None
 
+    def add_expert_rows(self, e: int, x: torch.Tensor, counts: torch.Tensor, w: torch.Tensor | None = None) -> None:
+        """`add_stacked` for one expert's rows ``x [1, n_e, C]``, without the E-wide padded stack.
+
+        Identical numerics (the padding's zero rows never contribute to the Gram), but the peak memory
+        tracks this expert's row count instead of ``E * cmax``.
+        """
+        assert self.E is not None
+        if isinstance(self.n, int):
+            self.n = torch.zeros(self.E, dtype=counts.dtype, device=counts.device)
+        self.n[e] += counts[0]
+        if "act_absmax" in self.want:
+            a = x.abs().amax(1).float()  # [1, C], same as amax over the padded rows (zeros add nothing)
+            if self.absmax is None:
+                self.absmax = torch.zeros(self.E, self.C, dtype=torch.float32, device=x.device)
+            torch.maximum(self.absmax[e], a[0], out=self.absmax[e])
+        if "hessian" in self.want:
+            H = self.H
+            if H is None:
+                H = torch.zeros(self.E, self.C, self.C, dtype=torch.float32, device=x.device)
+                self.H = H
+            self._acc(H[e : e + 1], x, w)  # a leading slice is contiguous; _acc writes it in place
+            self.weighted |= w is not None
+
     def result(self) -> dict[str, object]:
         """{stat name: value} with zeros where nothing was seen."""
         self._flush()
@@ -305,8 +328,6 @@ class ExpertStats:
     def _flush(self) -> None:
         if not self._pend:
             return
-        # the whole bank's widest expert, whatever span this holds
-        cmax = int(torch.stack([p[-1] for p in self._pend]).sum(0).max())
         e, x, h, input_weights, down_weights = (
             torch.cat(t) if len(self._pend) > 1 else t[0]
             for t in zip(*(p[:-1] for p in self._pend), strict=True)
@@ -316,20 +337,28 @@ class ExpertStats:
         E = self.inp.E
         order, e, pos, counts, _ = route(e, E)
         x, h = x[order], h[order]
-        xp = x.new_zeros(E, cmax, x.shape[-1])
-        xp[e, pos] = x
-        hp = h.new_zeros(E, cmax, h.shape[-1])
-        hp[e, pos] = h
-        if self.router_weighted or self._token_weighted:
-            input_padded = input_weights.new_zeros(E, cmax)
-            input_padded[e, pos] = input_weights[order]
-            down_padded = down_weights.new_zeros(E, cmax)
-            down_padded[e, pos] = down_weights[order]
-            self.inp.add_stacked(xp, counts, input_padded)
-            self.down.add_stacked(hp, counts, down_padded)
-        else:
-            self.inp.add_stacked(xp, counts)
-            self.down.add_stacked(hp, counts)
+        input_weights = input_weights[order]
+        down_weights = down_weights[order]
+        # Sparse per-expert accumulation: numerically identical to the [E, cmax, ...] padded stacks it
+        # replaces (zero rows never contribute to the Gram), but the peak stays at the widest single
+        # expert instead of `E * cmax` -- a skewed router (one expert taking most tokens) no longer OOMs.
+        off = 0
+        for e_id in range(E):
+            n_e = int(counts[e_id])
+            if n_e == 0:
+                continue
+            xe = x[off : off + n_e].unsqueeze(0)
+            he = h[off : off + n_e].unsqueeze(0)
+            cnt = counts[e_id : e_id + 1]
+            if self.router_weighted or self._token_weighted:
+                wi = input_weights[off : off + n_e].unsqueeze(0)
+                wd = down_weights[off : off + n_e].unsqueeze(0)
+                self.inp.add_expert_rows(e_id, xe, cnt, wi)
+                self.down.add_expert_rows(e_id, he, cnt, wd)
+            else:
+                self.inp.add_expert_rows(e_id, xe, cnt)
+                self.down.add_expert_rows(e_id, he, cnt)
+            off += n_e
 
     def result(self) -> dict[str, object]:
         """Routed Hessians and, when requested, all-token AWQ statistics."""
@@ -440,21 +469,36 @@ def observe_experts(
         order, e_s, pos = order[mine], e_s[mine] - lo, pos[mine]
     tok = order // k
     xr = x[tok]
-    xp = x.new_zeros(span, cmax, x.shape[-1])
-    xp[e_s, pos] = xr
     g = top_k_weights.reshape(-1)[order]
-    gp = g.new_zeros(span, cmax)
-    gp[e_s, pos] = g
-    projected = torch.bmm(xp, Wgu[lo : lo + span].transpose(1, 2))
-    if bgu is not None:
-        projected = projected + bgu[lo : lo + span].unsqueeze(1)
-    h = down_input(experts, projected, gp)
-    if cut is not None:
-        h = cut(h)
+    # Sparse per-expert projection: the [span, cmax, ...] padded stack this replaces never contributes
+    # through its zeros (the Gram ignores them), and under a skewed router the padded stack -- and the
+    # cut's fp32 product on it -- is the memory spike that OOMs; per-expert rows keep the peak at the
+    # widest single expert.
+    local = torch.bincount(e_s, minlength=span)
+    parts: list[torch.Tensor] = []
+    off = 0
+    for e_id in range(span):
+        n_e = int(local[e_id])
+        if n_e == 0:
+            continue
+        xe = xr[off : off + n_e]
+        projected = torch.nn.functional.linear(xe, Wgu[lo + e_id])
+        if bgu is not None:
+            projected = projected + bgu[lo + e_id]
+        h_e = down_input(experts, projected, g[off : off + n_e])
+        if cut is not None:
+            h_e = cut(h_e)
+        parts.append(h_e)
+        off += n_e
+    h = (
+        torch.cat(parts)
+        if parts
+        else x.new_zeros(0, fused_experts.down_weight(experts).shape[-1])
+    )
     stats.add(
         e_s,
         xr,
-        h[e_s, pos],
+        h,
         g,
         None if token_weights is None else token_weights.reshape(-1)[tok],
         None if down_token_weights is None else down_token_weights.reshape(-1)[tok],

@@ -201,13 +201,21 @@ EVALUATED_DOMAINS: dict[str, tuple[str, ...]] = {
 class GoalWorker(Agent, GoalCommandAgentMixin):
     """A worker whose CLI has its own `/goal`."""
 
+    _permission = isolation.UNFENCED
+
+
+class PlainWorker(Agent):
+    """A worker without `/goal`, granted up to `UNFENCED` so `sandbox: none` can derive without Landlock."""
+
+    _permission = isolation.UNFENCED
+
 
 class GoalAgents(AgentCollection):
     worker: GoalWorker
 
 
 class PlainAgents(AgentCollection):
-    worker: Agent
+    worker: PlainWorker
 
 
 class Envs(EnvCollection):

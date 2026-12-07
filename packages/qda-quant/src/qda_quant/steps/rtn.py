@@ -7,6 +7,8 @@ import torch
 from ..arch import ModelGraph
 from ..clips import CLIPS, Clip, ClipName
 from ..format import Format
+from ..solve import solve
+from ..solve.units import BoundUnit
 from ..step import LayerContext, QuantStep, Refused
 from ..target import KernelPlan
 
@@ -50,18 +52,48 @@ class RTN(QuantStep):
     def apply_layer(self, ctx: LayerContext) -> None:
         """Quantize every unit of the layer in place."""
         for u in self.units(ctx):
-            q = u.quantizer
-            # a format the clip does not serve takes the step's default clip
-            clip = self.clip_for(q.grid.name) or CLIPS[self.clip]
-            w = u.weight().to(ctx.device or u.params[0].device).float()
-            hd = None
-            if clip.needs_hessian:
-                h, _ = u.hessian()
-                hd = torch.diagonal(h.reshape(-1, *h.shape[-2:]), dim1=-2, dim2=-1)
-            made = q.fit_codes(w, clip.name)
-            if made is None:
-                s, z = clip.choose(q, w, hd)
-                codes = q.quantize(w, s, z)
-            else:
-                s, z, codes = made
-            u.write(codes, s, z)
+            dev = ctx.device or u.params[0].device
+            lo, hi = u.experts.indices(u.n_experts())[:2]
+            if hi - lo > 1 and solve.chunk_experts(hi - lo, *u.shape(), solve.free_bytes(dev)) < hi - lo:
+                self._quantize_bank(u, dev, lo, hi)
+                continue
+            u.write(*self._quantize(u, dev))
+
+    def _quantize(
+        self, u: BoundUnit, dev: torch.device, experts: slice | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        q = u.quantizer
+        # a format the clip does not serve takes the step's default clip
+        clip = self.clip_for(q.grid.name) or CLIPS[self.clip]
+        w = u.weight(experts).to(dev).float()
+        hd = None
+        if clip.needs_hessian:
+            h, _ = u.hessian(experts)
+            hd = torch.diagonal(h.to(dev).reshape(-1, *h.shape[-2:]), dim1=-2, dim2=-1)
+        made = q.fit_codes(w, clip.name)
+        if made is None:
+            s, z = clip.choose(q, w, hd)
+            codes = q.quantize(w, s, z)
+        else:
+            s, z, codes = made
+        return codes, s, z
+
+    def _quantize_bank(self, u: BoundUnit, dev: torch.device, lo: int, hi: int) -> None:
+        """Quantize experts ``lo:hi`` of a bank in chunks that fit the card."""
+        q, n, (rows, cols) = u.quantizer, hi - lo, u.shape()
+        codes_all = torch.empty((n, rows, cols), dtype=torch.int8, device=dev)
+        scale_all = torch.empty((n, rows, cols // q.group(cols)), dtype=torch.float32, device=dev)
+        zero_all = None
+        chunk = solve.chunk_experts(n, rows, cols, solve.free_bytes(dev))
+        for a in range(lo, hi, chunk):
+            b = min(a + chunk, hi)
+            codes, s, z = self._quantize(u, dev, slice(a, b))
+            i = a - lo
+            codes_all[i : i + b - a] = codes.to(torch.int8)
+            scale_all[i : i + b - a] = s
+            if z is not None:
+                if zero_all is None:
+                    zero_all = torch.empty_like(scale_all, dtype=z.dtype)
+                zero_all[i : i + b - a] = z
+            u.put_weights(q.dequant(codes, s, z), slice(a, b))
+        u.record(codes_all, scale_all, zero_all)

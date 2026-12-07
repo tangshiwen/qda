@@ -91,6 +91,7 @@ SUFFIXES = (
     ".qweight",
     ".qzeros",
     ".scales",
+    ".scale",
     ".g_idx",
     ".weight",
 )
@@ -109,13 +110,13 @@ PARTS = (
 CODES = (".weight_packed", ".qweight")
 #: The output head: llm-compressor's default keeps it out of its targets (its `ignore` list), and so does the
 #: body's count; the head lease prices it on its own.
-LM_HEAD = re.compile(r"(^|\.)lm_head$")
-ROUTER = re.compile(r"(^|\.)(mlp|mixer)\.gate$")
+LM_HEAD = re.compile(r"(^|\.)(lm_head|head)$")
+ROUTER = re.compile(r"(^|\.)(mlp|mixer|ffn)\.gate$")
 #: An `nn.Embedding` under any of the architectures' stored names: a model may hold more than one embedding
 #: (Gemma-4's per-layer embedding, `embed_tokens_per_layer`), and position embeddings are matrices of the same
 #: shape as a Linear. llm-compressor quantizes `nn.Linear` modules, so none of these is in either sum.
 EMBEDDING = re.compile(
-    r"(^|\.)(embed_tokens|embed_tokens_per_layer|token_embedding|input_embeddings|word_embeddings|"
+    r"(^|\.)(embed|embed_tokens|embed_tokens_per_layer|token_embedding|input_embeddings|word_embeddings|"
     r"position_embeddings|embed_positions|embeddings|embedding|wte|wpe|shared)$"
 )
 #: A fused expert bank: the experts' projections as one stacked tensor, with no `.weight` suffix.
@@ -212,6 +213,22 @@ def linear_names(d: Path | Mapping[str, dict]) -> set[str]:
     return {base for base, stored in _modules(d).items() if _linear(base, stored)}
 
 
+def _logical_weight_count(base: str, stored: Mapping[str, dict]) -> tuple[int, int] | None:
+    """Return `(weight_count, out_features)` for a decoder Linear, accounting for packed 4-bit native weights."""
+    entry = stored.get(base + ".weight") or stored.get(base)
+    if not entry:
+        return None
+    shape = entry.get("shape")
+    if not shape or len(shape) < 2:
+        return None
+    n = math.prod(shape)
+    # Native 4-bit packed weights (e.g. DeepSeek-V4 FP4 experts: I8/U8 storing 2 nibbles per byte + .scale).
+    dtype = entry.get("dtype")
+    if dtype in ("I8", "U8") and (base + ".scale" in stored or base + ".weight_scale" in stored):
+        n *= 2
+    return n, shape[-2]
+
+
 def decoder_linears(d: Path) -> dict[str, tuple[int, int]]:
     """Each decoder Linear of `d`: its weight count and its output width (`_linear`'s rule, headers only).
 
@@ -225,10 +242,10 @@ def decoder_linears(d: Path) -> dict[str, tuple[int, int]]:
     for base, stored in _modules(d).items():
         if not _linear(base, stored):
             continue
-        shape = (stored.get(base + ".weight") or stored.get(base) or {}).get("shape")
-        if not shape or len(shape) < 2:
+        info = _logical_weight_count(base, stored)
+        if info is None:
             continue
-        out[base] = (math.prod(shape), shape[-2])
+        out[base] = info
     return out
 
 
@@ -243,10 +260,10 @@ def denominator(anchor: Path) -> int:
     for base, stored in _modules(anchor).items():
         if not _linear(base, stored):
             continue
-        shape = (stored.get(base + ".weight") or stored.get(base) or {}).get("shape")
-        if shape is None:
+        info = _logical_weight_count(base, stored)
+        if info is None:
             raise CheckpointError(f"{base}: the original stores no weight tensor")
-        total += math.prod(shape)
+        total += info[0]
     return total
 
 
