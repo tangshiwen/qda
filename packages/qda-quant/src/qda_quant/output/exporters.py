@@ -144,20 +144,19 @@ class CompressedTensors(Exporter):
 
     feeds_stages = True  # a checkpoint step reads this layout
     supports_formats = True  # one config group per format_overrides format
+    quantize_mtp: bool = False
+    mtp_expert_format: str | None = None
+    mtp_linear_format: str | None = None
+    mtp_clip: str = "mse"
 
     def refusal(self, plan: Plan, recipe: Recipe) -> str | None:
-        """Refuse INT8 activations, grids without integer zero points, and builds where no step stores codes.
+        """Refuse grids without integer zero points and builds where no step stores codes.
 
         The last would publish a bf16 checkpoint under a quantized ``build.json``.
         """
-        from ..format import FORMATS
         from ..solve.grid import DEFAULT_GRID, GRIDS
         from ..step import QuantStep
 
-        # `ct_config` cannot write INT8 activations yet; refused here, at plan, not after the whole calibration run
-        if bad := [f.name for f in (plan.fmt, *plan.formats.values()) if f.act == "int8_token"]:
-            can = ", ".join(n for n, f in FORMATS.items() if f.act != "int8_token")
-            return f"{bad[0]}: INT8 activations (int-quantized) cannot be written yet; this exporter writes {can}"
         for s in recipe.steps:
             if isinstance(s, QuantStep) and not GRIDS[s.grid or DEFAULT_GRID].range_rule:
                 return f"{s.name}: grid {s.grid!r} has no integer zero points for compressed-tensors to store"
@@ -173,7 +172,19 @@ class CompressedTensors(Exporter):
         self, out_dir, source, graph, fmt, target, *, dtype=torch.bfloat16, formats=None
     ):
         """`qda_quant.output.export.Writer`."""
-        return Writer(out_dir, source, graph, fmt, target, dtype=dtype, formats=formats)
+        return Writer(
+            out_dir,
+            source,
+            graph,
+            fmt,
+            target,
+            dtype=dtype,
+            formats=formats,
+            quantize_mtp=self.quantize_mtp,
+            mtp_expert_format=self.mtp_expert_format,
+            mtp_linear_format=self.mtp_linear_format,
+            mtp_clip=self.mtp_clip,
+        )
 
 
 def _adopt(key: str, cls: type[Exporter]) -> None:

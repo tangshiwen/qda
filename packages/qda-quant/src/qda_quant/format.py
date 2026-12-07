@@ -152,6 +152,49 @@ class Format:
 
 #: The INT8 W8A8 spelling: the family name, then optionally symmetry and a group spelling.
 _W8A8I = re.compile(r"w8a8i(?:-(sym|asym))?(?:-(g\d+|pc))?")
+#: The INT4 W4A8-INT8 spelling: the family name, then optionally symmetry and a group spelling.
+_W4A8I = re.compile(r"w4a8i(?:-(sym|asym))?(?:-(g\d+|pc))?")
+
+
+@dataclass(frozen=True)
+class Int8W4A8(Format):
+    """INT4 weights (symmetric per-channel) with dynamic per-token symmetric INT8 activations.
+
+    Spelled ``w4a8i-sym-pc`` and defaulted by ``w4a8i`` (per-channel symmetric INT4 weights + dynamic
+    per-token symmetric INT8 activations, exported as compressed-tensors ``pack-quantized``).
+    """
+
+    weight_bits: int = 4
+    group_size: int = -1
+    symmetric: bool = True
+    act: str = "int8_token"
+
+    @property
+    def name(self) -> str:
+        """Canonical short name: ``w4a8i-sym-pc``."""
+        s = "sym" if self.symmetric else "asym"
+        g = "pc" if self.group_size == -1 else f"g{self.group_size}"
+        return f"w4a8i-{s}-{g}"
+
+    @staticmethod
+    def from_name(name: str) -> Format | None:
+        """The W4A8 INT8 format `name` spells, or None.
+
+        Raises:
+            Refused: `name` spells asymmetric or grouped weights.
+        """
+        m = _W4A8I.fullmatch(name)
+        if m is None:
+            return None
+        sym, g = m.groups()
+        if sym == "asym" or g not in (None, "pc"):
+            from .step import Refused  # here, not at the top: keeps this module light
+
+            raise Refused(
+                f"{name}: W4A8 INT8 accepts only symmetric per-channel weights; "
+                "w4a8i is symmetric per-output-channel ('w4a8i' or 'w4a8i-sym-pc')"
+            )
+        return Int8W4A8()
 
 
 @dataclass(frozen=True)
@@ -476,6 +519,7 @@ def _classes() -> list[type[Format]]:
 #: Formats by config name: built-ins and package registrations (see `qda_quant.registry`).
 W4A16 = Format(4, 128, symmetric=False)
 W4A8 = Format(4, 128, symmetric=True, act="fp8_token")
+W4A8I = Int8W4A8()
 W3A16 = Format(3, 128, symmetric=True)
 W8A8I = Int8W8A8()
 W8A8_FP8 = W8A8Fp8()
@@ -489,6 +533,7 @@ FORMATS: Registry[Format] = Registry(
         "w3a16": W3A16,
         "w4a16": W4A16,
         "w4a8": W4A8,
+        "w4a8i": W4A8I,
         "w8a8i": W8A8I,
         W8A8_FP8_FORMAT: W8A8_FP8,
         NVFP4_FORMAT: NVFP4,
@@ -501,5 +546,11 @@ FORMATS: Registry[Format] = Registry(
 
 
 #: Built-in formats under the short names: W4A16 asymmetric, W4A8 symmetric with FP8 activations,
-#: W3A16 symmetric, W8A8 FP8 weights with FP8 activations, and NVFP4 W4A4.
-PRESETS: dict[str, Format] = {"w4a16": W4A16, "w4a8": W4A8, "w3a16": W3A16, "w4a4": NVFP4}
+#: W4A8I symmetric per-channel with INT8 activations, W3A16 symmetric, and NVFP4 W4A4.
+PRESETS: dict[str, Format] = {
+    "w4a16": W4A16,
+    "w4a8": W4A8,
+    "w4a8i": W4A8I,
+    "w3a16": W3A16,
+    "w4a4": NVFP4,
+}

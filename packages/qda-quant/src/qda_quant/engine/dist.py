@@ -482,6 +482,8 @@ class Comm:
 
     def gather_objects(self, obj: Any) -> list[Any] | None:
         """Small Python objects (timings) from every rank to rank 0."""
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
         out = [None] * self.world if self.root else None
         dist.gather_object(obj, out, dst=0)
         return out

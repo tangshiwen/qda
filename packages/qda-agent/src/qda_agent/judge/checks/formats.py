@@ -59,6 +59,13 @@ class Stored:
             and self.act[:2] == (8, "float")
         ):
             return W8A8_FP8_FORMAT
+        if (
+            self.weight_bits == 4
+            and self.weight_type == "int"
+            and self.act is not None
+            and self.act[:2] == (8, "int")
+        ):
+            return "w4a8i"
         bits = "?" if self.act is None or self.act[0] is None else str(self.act[0])
         return f"w{self.weight_bits}a{'16' if self.act is None else bits}"
 
@@ -88,6 +95,8 @@ def format_key(name: str) -> str:
     f = Format.parse(name)
     if f.weight_type == "fp8":
         return f.name
+    if f.act == "int8_token" and f.weight_bits == 4:
+        return "w4a8i"
     return f"w{f.weight_bits}a{f.act_bits}"
 
 
@@ -744,6 +753,11 @@ def map_menu_problem(want: dict[str, Stored], menu: Sequence[str]) -> str | None
 #: `out_features < 32` scalar gates): a GDN per-head gate, and a MoE layer's shared experts.
 GDN_GATE = re.compile(r"(^|\.)in_proj_(a|b|ba)$")
 SHARED_EXPERT = re.compile(r"\.shared_experts?\.")
+#: DeepSeek-V4 always-float modules (attention primary inputs, grouped output, CSA/HCA compressor, indexer).
+DSV4_FLOAT = re.compile(
+    r"\.(attn\.(wq_a|wkv|wo_a)|self_attn\.(q_a_proj|kv_proj|o_a_proj))$"
+    r"|\.(compressor|indexer)\."
+)
 #: A gate narrower than this is a scalar (a MoE's shared-expert gate), kept bf16 by the planner.
 SCALAR_GATE = 32
 
@@ -754,6 +768,7 @@ def _may_stay_float(module: str, out_features: int) -> bool:
         out_features < SCALAR_GATE
         or GDN_GATE.search(module) is not None
         or SHARED_EXPERT.search(module) is not None
+        or DSV4_FLOAT.search(module) is not None
     )
 
 

@@ -116,13 +116,12 @@ def capture(*args: Any, **kwargs: Any) -> Any:
 def bank_cut(plan: KernelPlan | None) -> Callable[[torch.Tensor], torch.Tensor] | None:
     """The round trip a bank's inputs are cut with for `plan`, or None when its format never read a cut bank.
 
-    Only NVFP4 measures a bank on the kernel's cut: its input scales are one per 16 values, so the statistics
-    must see the distribution the kernel will. Every other act dtype's MoE recipes were solved on uncut expert
-    inputs (`fp8_e4m3` and `int8` included), so their banks stay exactly as they were before NVFP4.
+    NVFP4 and W4A8-INT8 measure expert banks on the kernel's activation cut so routed expert statistics see
+    the quantized activation distribution. FP8 W4A8 stays uncut to preserve existing FP8 recipes.
     """
-    if plan is None or plan.act_dtype != "nvfp4":
+    if plan is None or plan.act_dtype not in ("nvfp4", "int8"):
         return None
-    cut = ACT_CUTS["nvfp4"]
+    cut = ACT_CUTS[plan.act_dtype]
     assert cut is not None  # the ACT_CUTS table names one for every act dtype but bf16
     return cut.qdq
 
@@ -396,6 +395,11 @@ def _run(job: _Job, device: torch.device, comm: Any, log: Callable[[str], None])
         run.qparams, run.tensors = saved["qparams"], saved["tensors"]
         run.info.update(saved["info"])  # a model step's record (a rotated source block)
 
+    from .disk import is_dsv4_streaming_rotate
+
+    streaming_dsv4_rot = (
+        is_dsv4_streaming_rotate(plan) if plan.store.name == "disk" else None
+    )
     writer = job.writer
     last = max(i for i, (k, _) in enumerate(plan.segments) if k == "layers")
     w = None
@@ -403,6 +407,10 @@ def _run(job: _Job, device: torch.device, comm: Any, log: Callable[[str], None])
     cache_enabled = job.layer_cache is not None
     for si, (kind, steps) in enumerate(plan.segments):
         t = time.perf_counter()
+        if kind == "model" and streaming_dsv4_rot is not None:
+            # Disk residency rotates each layer on-the-fly in `Disk.place()` and outer/MTP tensors at finish.
+            stages.append(_stage(kind, steps, 0.0))
+            continue
         if kind == "model" and comm is not None:  # applied once before the ranks started (`_model_steps`)
             stages.append(_stage(kind, steps, job.model_seconds[si]))
             continue
@@ -479,7 +487,30 @@ def _run(job: _Job, device: torch.device, comm: Any, log: Callable[[str], None])
             info["rank_timings"] = ranks
         info["load_to_saved_s"] = round(time.perf_counter() - t0, 3)
         assert w is not None  # the last layer segment creates the writer
-        if hasattr(w, "add_model"):  # embeddings, final norm, head as the model steps left them
+        if streaming_dsv4_rot is not None:
+            from ..arch.derive import text_config
+            from ..steps._rotate_dsv4 import build_block_rotation, rotate_dsv4_source_blocks
+
+            cfg_t = text_config(m)
+            rot = build_block_rotation(
+                int(cfg_t.hidden_size),
+                block_size=int(getattr(streaming_dsv4_rot, "block_size", 128)),
+                seed=int(streaming_dsv4_rot.seed),
+                random_signs=True,
+            )
+            src_changed, mtp_record = rotate_dsv4_source_blocks(
+                Path(plan.source),
+                cfg_t,
+                rot,
+                dtype=job.dtype,
+                include_outer=True,
+            )
+            run.tensors.update(src_changed)
+            if mtp_record:
+                info.setdefault("dsv4_rotation", {}).update(mtp_record)
+            # Outer embed/final_norm/lm_head/hc_head are already in `run.tensors`; skip `add_model`
+            # (which would otherwise see meta tensors under `residency: disk`).
+        elif hasattr(w, "add_model"):  # embeddings, final norm, head as the model steps left them
             w.add_model(m, run.qparams, changed=any(k == "model" for k, _ in plan.segments))
         if run.tensors:  # modules outside the graph a step changed: the writer has to take them
             if not hasattr(w, "add_source_tensors"):

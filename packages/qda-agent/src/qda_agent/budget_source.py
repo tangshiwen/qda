@@ -24,7 +24,7 @@ from typing import Any, Literal
 __all__ = ["DEFAULT_BPW", "QUANT_METHODS", "BudgetRefused", "BudgetSpec", "HubPrice", "hub_price", "parse"]
 
 #: The default bits per quantized weight of a row, by its family.
-DEFAULT_BPW = {"w4a16": 4.4, "w4a8": 4.4, "w3a16": 3.4, "w4a4": 4.8}
+DEFAULT_BPW = {"w4a16": 4.4, "w4a8": 4.4, "w4a8i": 4.4, "w3a16": 3.4, "w4a4": 4.8}
 #: The `quantization_config.quant_method`s whose safetensors the judge's rule can price.
 QUANT_METHODS = ("compressed-tensors", "gptq", "awq")
 #: One part of a split GGUF: `<stem>-00001-of-00003.gguf`.
@@ -130,13 +130,14 @@ def hub_price(spec: BudgetSpec) -> HubPrice:
         BudgetRefused: a safetensors checkpoint of another kind than `QUANT_METHODS`.
     """
     from huggingface_hub import HfApi, hf_hub_download
+    from qda_quant.hub import model_sha
 
     from qda_agent.judge.checks.budget import linear_names, stored_bits
 
     repo = str(spec.repo)
     api = HfApi()
     try:
-        revision = api.model_info(repo).sha
+        revision = model_sha(repo)
         files = api.list_repo_files(repo, revision=revision)
     except Exception as e:  # noqa: BLE001 -- any Hub error (offline, gated, missing) is the refusal
         raise ValueError(f"--budget-bpw {spec}: cannot read the Hub repository ({e})") from None

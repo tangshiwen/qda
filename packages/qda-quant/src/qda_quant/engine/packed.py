@@ -244,15 +244,16 @@ _MEASURED = ("timings", "rank_timings", "residency", "load_to_saved_s")
 def is_packed(path: str | Path) -> bool:
     """True if `path` is a local compressed-tensors checkpoint this package reads back.
 
-    That is ``pack-quantized`` (integer codes), ``nvfp4-pack-quantized`` (E2M1 codes, FP8 group scales under a
-    per-module global scale), or ``mixed-precision`` storing those two per group (``Packed`` still refuses a mixed
-    group whose layout it cannot decode, naming the group).
+    That is ``pack-quantized`` (packed integer codes), ``int-quantized`` (unpacked int8 codes),
+    ``nvfp4-pack-quantized`` (E2M1 codes, FP8 group scales under a per-module global scale), or
+    ``mixed-precision`` storing those per group (``Packed`` still refuses a mixed group whose layout it
+    cannot decode, naming the group).
     """
     cfg = Path(path) / "config.json"
     if not cfg.is_file():
         return False
     q = json.loads(cfg.read_text()).get("quantization_config") or {}
-    return q.get("format") in ("pack-quantized", "nvfp4-pack-quantized", "mixed-precision")
+    return q.get("format") in ("pack-quantized", "int-quantized", "nvfp4-pack-quantized", "mixed-precision")
 
 
 def _targets_label(targets: Sequence[str]) -> str:
@@ -269,10 +270,26 @@ def _format_of(weights: dict, acts: dict | None) -> Format:
     group = -1 if weights.get("strategy") == "channel" else int(weights["group_size"])
     act = "bf16"
     if acts is not None:
-        if (acts.get("type"), acts.get("num_bits"), acts.get("strategy")) != ("float", 8, "token"):
-            raise Refused(f"input activations {acts}: only dynamic per-token FP8 (W4A8) is read")
-        act = "fp8_token"
-    return Format(int(weights["num_bits"]), group, bool(weights["symmetric"]), "int", act)
+        key = (acts.get("type"), acts.get("num_bits"), acts.get("strategy"))
+        if key == ("float", 8, "token"):
+            act = "fp8_token"
+        elif key == ("int", 8, "token") and bool(acts.get("symmetric", True)) and bool(acts.get("dynamic", True)):
+            act = "int8_token"
+        else:
+            raise Refused(
+                f"input activations {acts}: only dynamic per-token FP8 (W4A8) or INT8 (W4A8I) is read"
+            )
+    bits = int(weights["num_bits"])
+    sym = bool(weights["symmetric"])
+    if act == "int8_token" and (bits, group, sym) == (4, -1, True):
+        from ..format import Int8W4A8
+
+        return Int8W4A8()
+    if act == "int8_token" and (bits, group, sym) == (8, -1, True):
+        from ..format import Int8W8A8
+
+        return Int8W8A8()
+    return Format(bits, group, sym, "int", act)
 
 
 def _float_format(weights: dict, acts: dict | None) -> Format:
@@ -352,17 +369,30 @@ class Packed:
             self._groups.append((g["targets"], f))
         body = [f for t, f in self._groups if "Linear" in t]
         if not body:
-            raise Refused(f"{self.path}: no config group targets Linear")
+            if not self._groups:
+                raise Refused(f"{self.path}: no config group targets Linear")
+            # Mixed-precision compressed-tensors checkpoints (e.g. llm-compressor regex-targeted groups)
+            # may specify every group by regex without a catch-all "Linear" target; pick the last group
+            # (typically the MoE / body format) as fallback.
+            body = [self._groups[-1][1]]
         self.fmt = body[0]
         packed = {k[: -len(".weight_packed")] for k in self.where if k.endswith(".weight_packed")}
-        # an FP8 W8A8 module stores `<stem>.weight` (E4M3) beside `<stem>.weight_scale` (fp32); a float Linear
+        # an FP8 W8A8 or INT8 W8A8 module stores `<stem>.weight` beside `<stem>.weight_scale`; a float Linear
         # stores no scale, so the pair is what tells the two apart
-        fp8 = {
+        unpacked = {
             k[: -len(".weight")]
             for k in self.where
             if k.endswith(".weight") and f"{k[: -len('.weight')]}.weight_scale" in self.where
         }
-        self.stems = sorted(packed | {s for s in fp8 if self.format_of(s).weight_type == "fp8"})
+        self.stems = sorted(
+            packed
+            | {
+                s
+                for s in unpacked
+                if (sf := self.format_of(s)).weight_type == "fp8"
+                or (sf.act == "int8_token" and sf.weight_bits == 8)
+            }
+        )
         self._stems = frozenset(self.stems)
         tgt = self.record.get("target")
         if tgt is None and self.fmt.weight_type in ("e2m1", "fp8"):
@@ -422,7 +452,7 @@ class Packed:
         (NVFP4).
         """
         f = self.format_of(stem)
-        if f.weight_type == "fp8":
+        if f.weight_type == "fp8" or (f.act == "int8_token" and f.weight_bits == 8):
             return self.tensor(f"{stem}.weight"), None
         packed = self.tensor(f"{stem}.weight_packed")
         if f.weight_type == "e2m1":
@@ -570,7 +600,7 @@ def load_student(
     float_banks: set[str] = set()
     for name, mod in list(m.named_modules()):
         if fused_experts.is_bank(mod):
-            if names.tensor(f"{name}.0.down_proj.weight_packed") is None:
+            if _bank_first_down(src, names, name) is None:
                 # a bank `ignore` kept whole: the class's module stays, and only its two parameters are restored
                 float_banks.add(name)
                 continue
@@ -675,6 +705,15 @@ def load_float(src: Packed, device: torch.device, attn: str = "sdpa") -> torch.n
 _BANK_PARTS = ("gate_proj", "up_proj", "down_proj")
 
 
+def _bank_first_down(src: Packed, names: Any, name: str) -> tuple[str, str] | None:
+    """``(tensor_name, suffix)`` of expert 0's quantized ``down_proj``, or None if kept float."""
+    for suffix in (".0.down_proj.weight_packed", ".0.down_proj.weight"):
+        key = names.tensor(f"{name}{suffix}")
+        if key is not None and src.stem_of(key) is not None:
+            return key, suffix
+    return None
+
+
 def _bank_root(src: Packed, names: Any, name: str, mod: torch.nn.Module) -> tuple[str, int]:
     from ..arch.adapters import fused_experts
 
@@ -687,12 +726,13 @@ def _bank_root(src: Packed, names: Any, name: str, mod: torch.nn.Module) -> tupl
             f"{name}: a non-gated expert bank (per-expert up_proj and down_proj, no gate) is not read back "
             "from a packed checkpoint yet; serve it with a stock engine or rebuild from the float model"
         )
-    first = names.tensor(f"{name}.0.down_proj.weight_packed")
-    if first is None:
+    hit = _bank_first_down(src, names, name)
+    if hit is None:
         raise Refused(
             f"{name}: the checkpoint stores no quantized per-expert down_proj (fused or float experts)"
         )
-    root = first[: -len(".0.down_proj.weight_packed")]
+    first, suffix = hit
+    root = first[: -len(suffix)]
     return root, fused_experts.in_weight(mod).shape[0]
 
 

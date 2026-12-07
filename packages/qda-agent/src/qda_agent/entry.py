@@ -14,3 +14,9 @@ def main() -> int:
     from qda_agent.cli import main as cli_main
 
     return cli_main()
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(main())

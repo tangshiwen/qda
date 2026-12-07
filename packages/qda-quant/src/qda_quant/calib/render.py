@@ -228,10 +228,12 @@ def pool_files(pool: str, names: list[str]) -> tuple[dict[str, Path], dict[str, 
         if missing := [str(p) for p in files.values() if not p.is_file()]:
             raise Refused(f"--pool {root}: no {', '.join(missing)}")
         return files, {"dir": str(root)}
-    from huggingface_hub import HfApi, hf_hub_download
+    from huggingface_hub import hf_hub_download
+
+    from ..hub import dataset_sha
 
     repo, _, revision = pool.partition("@")
-    sha = HfApi().dataset_info(repo, revision=revision or None).sha
+    sha = dataset_sha(repo, revision or None)
     files = {n: Path(hf_hub_download(repo, f"{n}.jsonl", repo_type="dataset", revision=sha)) for n in names}
     return files, {"dataset": repo, "revision": sha}
 

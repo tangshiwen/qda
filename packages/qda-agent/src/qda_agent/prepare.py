@@ -62,7 +62,14 @@ if TYPE_CHECKING:
 __all__ = ["Prepare", "Refusal", "Step", "calib_thinking_note", "main", "plan", "search_config"]
 
 #: The run's format -> candidate 0's build method.
-FORMATS = {"w4a16": "gptq", "w4a8": "gptq", "w3a16": "gptq", "w4a4": "gptq", "gguf-q4km": cand0.GGUF}
+FORMATS = {
+    "w4a16": "gptq",
+    "w4a8": "gptq",
+    "w4a8i": "gptq",
+    "w3a16": "gptq",
+    "w4a4": "gptq",
+    "gguf-q4km": cand0.GGUF,
+}
 
 
 def _requested_format(raw: str) -> tuple[str, Format, bool]:
@@ -77,7 +84,8 @@ def _requested_format(raw: str) -> tuple[str, Format, bool]:
         fmt = Format.parse(raw)
     except Refused as e:  # an unknown spelling
         raise Refusal(f"--format {raw!r}: {e}") from None
-    preset = f"w{fmt.weight_bits}a{fmt.act_bits}"  # NVFP4's activations are 4-bit, so `w4a4`, not `w4a8`
+    # Distinguish INT8 activations (`w4a8i`) from FP8 (`w4a8`) and NVFP4 (`w4a4`).
+    preset = f"w{fmt.weight_bits}a8i" if fmt.act == "int8_token" else f"w{fmt.weight_bits}a{fmt.act_bits}"
     if preset not in FORMATS:
         raise Refusal(f"--format {raw!r}: one of {', '.join(FORMATS)}")
     return preset, fmt, "-g" in raw.lower() or raw.lower().endswith("-pc")
@@ -110,7 +118,7 @@ REF_CARD_FILL = 0.6
 #: Candidate 0's bytes over the bf16 model's, for the disk estimate (Qwen3-8B: 5.03 GB Q4_K_M of 16.4 GB).
 #: A W4A4 candidate stores about 4.25 bits a weight plus a 16-bit head: the released Qwen3.8-27B W4A4 is
 #: 21.9 GB of its 55.6 GB bf16 (0.394), rounded up.
-SIZE_RATIO = {"w4a16": 0.35, "w4a8": 0.35, "w3a16": 0.30, "w4a4": 0.40, "gguf-q4km": 0.31}
+SIZE_RATIO = {"w4a16": 0.35, "w4a8": 0.35, "w4a8i": 0.35, "w3a16": 0.30, "w4a4": 0.40, "gguf-q4km": 0.31}
 #: A search's run directory in candidate 0 sizes: the agent's own builds and the judge's frozen copies of what it
 #: read and handed in. It has no cap (builds stop only at the free-space floor); measured 4.1x (0.25 GPU-h,
 #: Qwen3-0.6B), 5.2x (1 GPU-h, Qwen3.5-4B) and 6.3x (4 GPU-h, Qwen3-Coder-30B-A3B), so this is a typical size.
@@ -713,9 +721,9 @@ def _model_step(p: Prepare) -> Step:
         return None
 
     def run() -> None:
-        from huggingface_hub import HfApi
+        from qda_quant.hub import model_sha
 
-        sha = HfApi().model_info(p.repo, revision=p.revision or None).sha
+        sha = model_sha(p.repo, p.revision or None)
         subprocess.run(
             [_hf(p), "download", p.repo, "--revision", str(sha), "--local-dir", str(p.model_dir)], check=True
         )
@@ -757,6 +765,19 @@ def sampling(model_dir: Path) -> dict[str, Any] | None:
     return default_sampling(model_dir)
 
 
+def _uses_torch_ref(p: Prepare, model: Path) -> bool:
+    """True when `qda-kl ref` should use `--backend torch` (e.g. w4a8i / deepseek_v4 on SM80)."""
+    if not p.gguf and getattr(p.fmt, "act", None) == "int8_token":
+        return True
+    try:
+        cfg = json.loads((model / "config.json").read_text())
+        if cfg.get("model_type") == "deepseek_v4":
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def ref_command(
     p: Prepare,
     model: Path,
@@ -773,6 +794,12 @@ def ref_command(
     so one engine load settles both prompt sets.
     """
     command = [*p.qda_kl(), "ref", "--model", str(model), "--prompts", str(prompts), "--out", str(out)]
+    if _uses_torch_ref(p, model):
+        command += ["--backend", "torch", "--max-text-tokens", "512"]
+        # Drop --cache when using torch backend (torch builds directly into --out).
+        filtered = [x for x in (extra or []) if x != "--cache"]
+        command += filtered
+        return command
     command += [
         "--tp",
         str(ref_layout(p, model)[0]),
@@ -1072,10 +1099,10 @@ def _calib_step(p: Prepare) -> Step:
     def run() -> None:
         if p.calib_file is not None:
             record = _check_calib(p)
-            from huggingface_hub import HfApi
+            from qda_quant.hub import dataset_sha
 
             repo, _, revision = POOL.partition("@")
-            sha = str(HfApi().dataset_info(repo, revision=revision or None).sha)
+            sha = str(dataset_sha(repo, revision or None))
             subprocess.run([_hf(p), *_pools_command(p, sha)[1:]], check=True)
             pools = {n: sha256(p.pools / f"{n}.jsonl") for n in AGENT_POOLS}
             p.save(calib_file={**record, "pools": pools, "pool_revision": sha})
@@ -1937,6 +1964,13 @@ def search_config(p: Prepare) -> dict[str, Any]:
     if not p.gguf and p.fmt.act == "nvfp4_block":
         # W4A4 rows: NVFP4 dense (or mixed with FP8 W8A8); the W4 default's g16 formats are refused on sm100
         judge["format_menu"] = ["bf16", "w8a8-fp8", row_format]
+    elif not p.gguf and p.fmt.act == "int8_token":
+        # W4A8-INT8 rows on A100: score via PyTorch fake-quant scorer (no stock vLLM CUDA MoE W4A8-INT8 kernel)
+        # and skip vLLM serve_check; admit bf16, w8a16, and w4a8i in the format menu.
+        judge["format_menu"] = ["bf16", "w8a16", "w4a8i"]
+        judge["kl_scorer"] = "fakequant"
+        judge["kl_moe_args"] = []
+        judge["check_cmd"] = None
     return {
         "model": model,
         "format": row_format,

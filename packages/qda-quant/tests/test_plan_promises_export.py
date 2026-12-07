@@ -92,10 +92,7 @@ def test_the_registry_has_a_written_format(tiny, monkeypatch, tmp_path):
     assert any(_green(tiny, n) and _written(tiny, n, monkeypatch, tmp_path) for n, _ in FORMATS.items())
 
 
-def test_w8a8i_is_refused_at_plan_naming_what_can_be_built(tiny):
+def test_w8a8i_plans_green_and_passes_exporter_check(tiny):
     r = _recipe(tiny)
     plan = compile_plan(str(tiny / "m"), r, Format.parse("w8a8i"), Target(), [torch.device("cpu")])
-    with pytest.raises(Refused, match=r"w8a8i-sym-pc: INT8 activations .* cannot be written yet") as e:
-        check_exporter(CompressedTensors(), plan, r)
-    can = [n for n, f in FORMATS.items() if f.act != "int8_token"]
-    assert can and all(n in str(e.value) for n in can) and "w8a8i" not in str(e.value).split("writes")[1]
+    check_exporter(CompressedTensors(), plan, r)

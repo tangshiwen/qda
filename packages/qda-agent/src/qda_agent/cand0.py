@@ -226,13 +226,31 @@ def candidate0_recipe(
     steps: list[dict[str, Any]] = [{method: dict(METHODS[method])}]
     if gsq:  # quantize first, then refine the codes the method wrote
         steps.append({"gsq": {}})
-    return {
+    recipe: dict[str, Any] = {
         "model": cfg.model,
         "format": cfg.format,
         "out": str(out),
         "steps": steps,
         "calib": {"file": calib},
     }
+    try:
+        model_cfg = json.loads((Path(cfg.model) / "config.json").read_text())
+        if model_cfg.get("model_type") == "deepseek_v4":
+            recipe["residency"] = "disk"
+            if os.environ.get("QDA_QUANTIZE_SHARED_EXPERTS") == "1":
+                recipe["ignore"] = ["gdn_gates"]
+            if os.environ.get("QDA_QUANTIZE_MTP") == "1":
+                recipe["exporter"] = {
+                    "compressed_tensors": {
+                        "quantize_mtp": True,
+                        "mtp_expert_format": cfg.format,
+                        "mtp_linear_format": os.environ.get("QDA_MTP_LINEAR_FORMAT", cfg.format),
+                        "mtp_clip": os.environ.get("QDA_MTP_CLIP", "mse"),
+                    }
+                }
+    except (OSError, ValueError):
+        pass
+    return recipe
 
 
 def build_program(cfg: Inputs) -> list[str]:

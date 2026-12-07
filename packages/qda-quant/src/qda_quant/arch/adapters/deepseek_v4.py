@@ -25,6 +25,7 @@ block per MTP layer), so the compressed-tensors ``ignore`` must name those; `dra
 
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import replace
 from typing import cast
@@ -221,16 +222,29 @@ class DeepseekV4:
 
     def export_config(self, config: dict) -> dict:
         """Translate explicit HF attention, routing and RoPE settings into stock serving aliases."""
+        # Keep the source config intact (no HF default-field expansion or compress_ratios truncation)
+        # when it already carries native serving fields; only translate modern HF configs that declare
+        # layer_types / mlp_layer_types / split rope_parameters.
+        cfg = copy.deepcopy(config)
+        has_hf_layout = (
+            "layer_types" in cfg
+            or "mlp_layer_types" in cfg
+            or (isinstance(cfg.get("rope_parameters"), dict) and "main" in cfg["rope_parameters"])
+        )
+        if not has_hf_layout:
+            cfg.setdefault("topk_method", "noaux_tc")
+            return cfg
+
         from transformers import DeepseekV4Config
 
-        # Loading uses this same HF config normalization, including legacy native fields.
-        cfg = {**config, **DeepseekV4Config(**config).to_dict()}
+        hf = DeepseekV4Config(**config).to_dict()
         # HF's non-hash router always has a correction bias; this legacy flag makes both
         # engines allocate it and still use V4's ungrouped scoring function.
         cfg["topk_method"] = "noaux_tc"
         if "layer_types" in cfg:
+            rates = cfg.get("compress_rates") or hf["compress_rates"]
             cfg["compress_ratios"] = [
-                0 if kind == "sliding_attention" else cfg["compress_rates"][kind]
+                0 if kind == "sliding_attention" else rates[kind]
                 for kind in cfg["layer_types"]
             ]
         if "mlp_layer_types" in cfg:
@@ -239,14 +253,15 @@ class DeepseekV4:
             if kinds != ["hash_moe"] * count + ["moe"] * (len(kinds) - count):
                 raise Refused("DeepSeek-V4 stock serving requires hash MoE layers to form a prefix")
             cfg["num_hash_layers"] = count
-        rope = cfg.get("rope_parameters") or {}
-        if "main" in rope:
+        rope = cfg.get("rope_parameters")
+        if isinstance(rope, dict) and "main" in rope:
             main, compress = rope["main"], rope["compress"]
             if main["rope_type"] != "default":
                 raise Refused("DeepSeek-V4 stock serving requires unscaled main RoPE")
             cfg["rope_theta"] = main["rope_theta"]
             cfg["compress_rope_theta"] = compress["rope_theta"]
-            cfg["qk_rope_head_dim"] = int(cfg["head_dim"] * main["partial_rotary_factor"])
+            head_dim = cfg.get("head_dim", hf["head_dim"])
+            cfg["qk_rope_head_dim"] = int(head_dim * main["partial_rotary_factor"])
             if compress["partial_rotary_factor"] != main["partial_rotary_factor"]:
                 raise Refused("DeepSeek-V4 stock serving requires equal main/compressed rotary widths")
             flat = {**compress, "rope_theta": cfg["rope_theta"]}
@@ -255,7 +270,9 @@ class DeepseekV4:
                     rope_type="yarn",
                     factor=1.0,
                     attention_factor=1.0,
-                    original_max_position_embeddings=cfg["max_position_embeddings"],
+                    original_max_position_embeddings=cfg.get(
+                        "max_position_embeddings", hf["max_position_embeddings"]
+                    ),
                 )
             elif compress["rope_type"] != "yarn":
                 raise Refused("DeepSeek-V4 stock serving supports default or YaRN compressed RoPE")

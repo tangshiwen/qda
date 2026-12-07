@@ -53,6 +53,8 @@ def pack_module(
         return _pack_nvfp4(f, mod, qp, sl, names)
     if f.weight_type == "fp8":
         return _pack_fp8(mod, qp, sl, names)
+    if f.act == "int8_token" and f.weight_bits == 8:
+        return _pack_int8(mod, qp, sl, names)
     shift = 0 if f.symmetric else -(1 << (f.weight_bits - 1))  # unsigned -> CT's signed codes
     codes = qp["codes"][sl] if sl else qp["codes"]
     b = f.weight_bits
@@ -111,6 +113,33 @@ def _pack_fp8(
     return {
         weight_name: codes.to(torch.float8_e4m3fn).contiguous(),
         scale_name: scale.reshape(-1, 1).to(torch.float32).contiguous(),
+    }
+
+
+def _pack_int8(
+    mod: str, qp: dict[str, Any], sl: tuple, names: dict[str, str] | None
+) -> dict[str, torch.Tensor]:
+    """`pack_module` of an INT8 W8A8 entry: compressed-tensors' ``int-quantized`` tensors of one Linear.
+
+    ``weight`` holds the signed int8 values ``[out, in]`` and ``weight_scale`` the per-output-channel bf16
+    scale ``[out, 1]``; no ``weight_packed``, ``weight_shape``, or ``weight_zero_point`` is written.
+    """
+    if mod.endswith(_FUSED):
+        raise ValueError(f"{mod}: INT8 W8A8 experts are stored one Linear per expert, not as a stacked bank")
+    weight_name = (names or {}).get("weight", f"{mod}.weight")
+    scale_name = (names or {}).get("scale", f"{mod}.weight_scale")
+    if not weight_name.endswith(".weight") or not scale_name.endswith(".weight_scale"):
+        raise ValueError(
+            f"{mod}: an INT8 W8A8 layout names its tensors weight and weight_scale, not {weight_name!r} and "
+            f"{scale_name!r}"
+        )
+    codes = qp["codes"][sl] if sl else qp["codes"]
+    scale = qp["scale"][sl] if sl else qp["scale"]
+    if scale.reshape(-1, 1).shape[0] != codes.reshape(-1, codes.shape[-1]).shape[0]:
+        raise ValueError(f"{mod}: {scale.shape} scales for {codes.shape} weights")
+    return {
+        weight_name: codes.to(torch.int8).contiguous(),
+        scale_name: scale.reshape(-1, 1).to(torch.bfloat16).contiguous(),
     }
 
 

@@ -348,3 +348,7 @@ def _paired(a: argparse.Namespace) -> int:
     if a.seed is not None:
         argv += ["--seed", str(a.seed)]
     return paired_main(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

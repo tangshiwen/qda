@@ -130,6 +130,11 @@ class Writer(_SourceTensors, _CheckpointConfig):
         target: Target,
         dtype: torch.dtype = torch.bfloat16,
         formats: dict[str, Format] | None = None,
+        *,
+        quantize_mtp: bool = False,
+        mtp_expert_format: str | None = None,
+        mtp_linear_format: str | None = None,
+        mtp_clip: str = "mse",
     ):
         self.out = Path(out_dir)
         self.src = Path(source)
@@ -144,6 +149,13 @@ class Writer(_SourceTensors, _CheckpointConfig):
         self.where, self.meta, self.config = self.names.where, self.names.meta, self.names.config
         self.preserved = {self.names.tensor(k) for k in graph.extra.get("preserved_tensors", ())}
         self.quantized: set[str] = set()  # source module names written quantized
+        self.quantize_mtp: bool = quantize_mtp
+        self.mtp_expert_fmt: Format | None = (
+            Format.parse(mtp_expert_format) if mtp_expert_format else (self.fmt if quantize_mtp else None)
+        )
+        self.mtp_linear_fmt: Format | None = Format.parse(mtp_linear_format) if mtp_linear_format else None
+        self.mtp_clip: str = mtp_clip
+        self.mtp_quantized: dict[str, tuple[Format, set[str]]] = {}
         self.decoded: set[str] = set()  # source module names written as decoded float weights
         #: source module names decoded in `finish`: weights no step touched (a draft's layers)
         self.kept_decoded: set[str] = set()
@@ -272,19 +284,84 @@ class Writer(_SourceTensors, _CheckpointConfig):
 
     @torch.no_grad()
     def add_source_tensors(self, tensors: dict[str, torch.Tensor]) -> None:
-        """Write source tensors a model step transformed outside the graph (a rotated vision merger).
+        """Write source tensors a model step transformed outside the graph (a rotated vision merger or MTP block).
 
-        Keys are model tensor names; the source-name map resolves them, and `finish` then copies neither them
-        nor their stored parts.
+        Keys are model tensor names or synthesized checkpoint tensor names (e.g. ``mtp.2.final_correction.blocks``
+        and ``mtp.0.context_correction.blocks`` emitted by DeepSeek-V4 R1 rotation). Existing source tensors are
+        resolved through the source-name map and stored/covered so `finish` copies neither them nor their old
+        codec parts; newly synthesized tensors absent from the source checkpoint are written directly.
+        When `self.quantize_mtp` is enabled, eligible 2-D ``mtp.*`` weights are quantized on the fly instead of
+        being stored in BF16.
         """
         out: dict[str, torch.Tensor] = {}
         for name, v in tensors.items():
             key = self.names.tensor(name)
             if key is None:
+                if name.endswith((".final_correction.blocks", ".context_correction.blocks")):
+                    out[name] = v.detach()
+                    continue
                 raise KeyError(f"{name}: no tensor of that name in the source checkpoint")
+            if self.quantize_mtp and self._maybe_quantize_mtp(key, v, out):
+                if len(out) >= 128:
+                    self._push(out)
+                    out = {}
+                continue
             out[self._served(key)] = self._stored(key, v)
             self.covered.add(key)
-        self._push(out)
+        if out:
+            self._push(out)
+
+    @torch.no_grad()
+    def _maybe_quantize_mtp(self, key: str, v: torch.Tensor, out: dict[str, torch.Tensor]) -> bool:
+        """Quantize one 2-D `mtp.*` weight into `out` if `self.quantize_mtp` targets it; return True if handled."""
+        if not key.endswith(".weight") or v.ndim != 2:
+            return False
+        from .mtp_quant import classify_mtp_module, quantize_mtp_weight
+
+        mod = key.removesuffix(".weight")
+        role = classify_mtp_module(mod)
+        if role == "expert":
+            fmt = self.mtp_expert_fmt
+            kind = "moe"
+        elif role == "linear":
+            fmt = self.mtp_linear_fmt
+            kind = "dense"
+        else:
+            return False
+        if fmt is None:
+            return False
+        qp = quantize_mtp_weight(v, fmt, self.target, kind=kind, clip=self.mtp_clip)
+        packed = self._pack_module(mod, qp)
+        for pk, pv in packed.items():
+            out[self._served(pk)] = pv
+        self.quantized.add(mod)
+        self.replaced.update(self._parts(key))
+        self.covered.add(key)
+        self.mtp_quantized.setdefault(fmt.name, (fmt, set()))[1].add(mod)
+        return True
+
+    @torch.no_grad()
+    def _quantize_uncovered_mtp(self) -> None:
+        """Quantize any remaining ``mtp.*`` 2-D weights from the source checkpoint (when no rotation touched them)."""
+        if not self.quantize_mtp:
+            return
+        from .mtp_quant import classify_mtp_module
+
+        out: dict[str, torch.Tensor] = {}
+        for k in sorted(self.where):
+            if k in self.covered or k in self.replaced or not k.endswith(".weight"):
+                continue
+            mod = k.removesuffix(".weight")
+            role = classify_mtp_module(mod)
+            if (role == "expert" and self.mtp_expert_fmt is not None) or (
+                role == "linear" and self.mtp_linear_fmt is not None
+            ):
+                w = self._source_weight(k, self.dtype)
+                if self._maybe_quantize_mtp(k, w, out) and len(out) >= 128:
+                    self._push(out)
+                    out = {}
+        if out:
+            self._push(out)
 
     def _served(self, name: str) -> str:
         """`name` under the graph adapter's declared ``serve_names`` (packed parts and scales alike)."""
@@ -415,6 +492,7 @@ class Writer(_SourceTensors, _CheckpointConfig):
             The checkpoint directory.
         """
         self._pack_source_only()
+        self._quantize_uncovered_mtp()
         decoded = self._decode_kept()
         by_file: dict[str, list[str]] = {}
         for k, f in self.where.items():

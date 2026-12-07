@@ -223,7 +223,7 @@ def auto_format(
     kept = kept_unservable(unservable_widths(modules, fmt, target), fmt)
     modules = tuple(m for m in modules if m.name not in kept)
     feasible = tuple(working_group_sizes(fmt, modules, target))
-    if explicit:
+    if explicit or fmt.group_size == -1:
         if fmt.group_size in feasible:
             return Decision(fmt, None, feasible)
         raise Refused(_refusal(fmt, modules, target, feasible))

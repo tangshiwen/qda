@@ -663,10 +663,10 @@ class HFSource(CalibSource):
         """
         if _COMMIT.fullmatch(self.revision):
             return
-        from huggingface_hub import HfApi
+        from ..hub import dataset_sha
 
         try:
-            sha = HfApi().dataset_info(self.dataset, revision=self.revision).sha
+            sha = dataset_sha(self.dataset, self.revision)
         except Exception as e:  # noqa: BLE001  (any hub error: say it, refuse)
             raise Refused(
                 f"calib hf {self.dataset}@{self.revision}: cannot resolve the revision: "

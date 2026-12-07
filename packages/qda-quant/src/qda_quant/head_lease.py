@@ -21,13 +21,14 @@ HEAD_LEASE = {
     "w4a16": ("bf16", "w8a16", "w4a16"),
     "w3a16": ("bf16", "w8a16", "w4a16"),
     "w4a8": ("bf16", "w8a16"),
+    "w4a8i": ("bf16", "w8a16"),
     "w4a4": ("bf16", "fp8"),
 }
 
 
 def family(fmt: str) -> str:
     """The `HEAD_LEASE` key of a format spelling: ``w4a16-asym-g128`` -> ``w4a16``, ``w4a8`` -> ``w4a8``,
-    ``w4a4-nvfp4`` -> ``w4a4``, ``w8a8-fp8`` -> ``fp8``, ``bf16``."""
+    ``w4a8i`` -> ``w4a8i``, ``w4a4-nvfp4`` -> ``w4a4``, ``w8a8-fp8`` -> ``fp8``, ``bf16``."""
     from .format import Format
 
     if fmt.strip().lower() == "bf16":
@@ -37,6 +38,8 @@ def family(fmt: str) -> str:
         return "fp8"
     if f.act == "nvfp4_block":
         return "w4a4"
+    if f.act == "int8_token":
+        return f"w{f.weight_bits}a8i"
     return f"w{f.weight_bits}a{16 if f.act == 'bf16' else 8 if f.act == 'fp8_token' else f.act}"
 
 

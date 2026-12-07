@@ -526,7 +526,7 @@ def _sm90_rows(target: Target, fmt: Format, kind: LayerKind) -> KernelPlan:
 
     ver = _version(target.vllm)
     if fmt.act == "int8_token":
-        why = _int8_w8a8_refusal(fmt, kind, target.vllm)
+        why = _int8_act_refusal(fmt, kind, target.vllm)
     elif fmt.weight_type == "fp8":
         why = _fp8_w8a8_refusal(fmt, kind, target)
     else:
@@ -598,16 +598,65 @@ def _version(v: str) -> tuple[int, int]:
     return major, minor
 
 
+def _int8_w4a8_refusal(fmt: Format, kind: LayerKind) -> str | None:
+    """Why W4A8-INT8 does not serve `fmt`, or None."""
+    if fmt.weight_type != "int" or (fmt.weight_bits, fmt.group_size, fmt.symmetric) != (4, -1, True):
+        return "W4A8 INT8 takes only int4 weights symmetric per channel, not asymmetric or grouped ones"
+    if kind not in ("dense", "moe"):
+        return f"W4A8 INT8 does not support layer kind {kind!r}"
+    return None
+
+
+#: W4A8 INT8 (per-channel symmetric INT4 weights + dynamic per-token symmetric INT8 activations).
+_INT8_W4A8_DENSE = KernelPlan(
+    "HummingLinearKernel",
+    scale_dtype="bf16",
+    act_dtype="int8",
+    zero_point=False,
+    act_order=("none", "static"),
+    notes=(
+        "int4 symmetric per-channel weights with dynamic per-token symmetric int8 activations "
+        "(compressed-tensors pack-quantized)",
+    ),
+)
+
+_INT8_W4A8_MOE = KernelPlan(
+    "W4A8Int8Experts",
+    scale_dtype="bf16",
+    act_dtype="int8",
+    zero_point=False,
+    act_order=("none", "static"),
+    notes=(
+        "int4 symmetric per-channel expert weights with dynamic per-token symmetric int8 activations "
+        "(compressed-tensors pack-quantized)",
+    ),
+)
+
+
+def _int8_act_refusal(fmt: Format, kind: LayerKind, vllm: str) -> str | None:
+    """Why an INT8-activation format (`w4a8i` or `w8a8i`) is refused, or None."""
+    if fmt.weight_type == "int" and fmt.weight_bits == 4:
+        return _int8_w4a8_refusal(fmt, kind)
+    return _int8_w8a8_refusal(fmt, kind, vllm)
+
+
+def _int8_act_plan(fmt: Format, kind: LayerKind) -> KernelPlan:
+    """The `KernelPlan` for an INT8-activation format (`w4a8i` or `w8a8i`)."""
+    if fmt.weight_type == "int" and fmt.weight_bits == 4:
+        return _INT8_W4A8_DENSE if kind == "dense" else _INT8_W4A8_MOE
+    return _INT8_W8A8 if kind == "dense" else _INT8_W8A8_MOE
+
+
 def _int8_w8a8_refusal(fmt: Format, kind: LayerKind, vllm: str) -> str | None:
-    """Why vLLM's INT8 W8A8 does not serve `fmt`, or None. Its dense kernel has no capability floor."""
+    """Why vLLM's INT8 W8A8 does not serve `fmt`, or None. Its dense and MoE kernels have no capability floor."""
     if vllm != "0.33.0":
         return "the INT8 W8A8 row is read from vLLM 0.33.0; which kernel binds it here is not known"
     if fmt.weight_type != "int" or (fmt.weight_bits, fmt.group_size, fmt.symmetric) != (8, -1, True):
         return (
             "vLLM's INT8 W8A8 takes only int8 weights symmetric per channel, not asymmetric or grouped ones"
         )
-    if kind != "dense":
-        return "no INT8 W8A8 expert row: vLLM serves those through Triton or Humming, which QDA has not read"
+    if kind not in ("dense", "moe"):
+        return f"INT8 W8A8 does not support layer kind {kind!r}"
     return None
 
 
@@ -616,7 +665,20 @@ _INT8_W8A8 = KernelPlan(
     "CutlassInt8ScaledMMLinearKernel",
     act_dtype="int8",
     zero_point=False,
+    act_order=("none", "static"),
     notes=("int8 weights times per-token int8 activations, then the fp32 weight_scale; no bf16 dequant",),
+)
+
+_INT8_W8A8_MOE = KernelPlan(
+    "W8A8Int8Experts",
+    scale_dtype="bf16",
+    act_dtype="int8",
+    zero_point=False,
+    act_order=("none", "static"),
+    notes=(
+        "int8 symmetric per-channel expert weights with dynamic per-token symmetric int8 activations "
+        "(compressed-tensors int-quantized)",
+    ),
 )
 
 
@@ -698,7 +760,7 @@ def _sm90(fmt: Format, kind: LayerKind, ver: tuple[int, int], backend: str | Non
     acts = ("none", "static") if ver >= (0, 30) else ("none", "static", "group")
     zp = not fmt.symmetric
     if fmt.act == "int8_token":
-        return _INT8_W8A8
+        return _int8_act_plan(fmt, kind)
     if fmt.weight_type == "fp8":
         return _FP8_W8A8
     if fmt.act == "fp8_token":
@@ -904,7 +966,7 @@ def _sm80_refusal(target: Target, fmt: Format, kind: LayerKind) -> str | None:
     if fmt.act == "fp8_token":
         return W4A8_NEEDS_HOPPER
     if fmt.act == "int8_token":
-        return _int8_w8a8_refusal(fmt, kind, target.vllm)
+        return _int8_act_refusal(fmt, kind, target.vllm)
     if fmt.weight_type != "int" or fmt.act != "bf16" or fmt.weight_bits not in (3, 4):
         return (
             "this format has no sm80 row (int4 and int3 weight-only are the WNA16 rows here); for this card "
@@ -934,7 +996,7 @@ def _sm80_rows(target: Target, fmt: Format, kind: LayerKind) -> KernelPlan:
     if why := _sm80_refusal(target, fmt, kind):
         raise Refused(f"{fmt.name} {kind} on {target.arch} vLLM {target.vllm}: {why}")
     if fmt.act == "int8_token":
-        return _INT8_W8A8
+        return _int8_act_plan(fmt, kind)
     if fmt.weight_bits == 3:
         return _humming_int3(fmt, kind)
     notes = ("bf16 dequant (q - z) * s; vLLM says fp16 is faster than bf16 on Marlin before sm90",)
@@ -1016,7 +1078,7 @@ def _ada_refusal(target: Target, fmt: Format, kind: LayerKind) -> str | None:
     if fmt.act == "fp8_token":
         return W4A8_NEEDS_HOPPER
     if fmt.act == "int8_token":
-        return _int8_w8a8_refusal(fmt, kind, target.vllm)
+        return _int8_act_refusal(fmt, kind, target.vllm)
     if fmt.weight_type != "int" or fmt.act != "bf16":
         return f"the {target.arch} rows are int4 (w4a16) and int3 (w3a16) weight-only"
     if fmt.weight_bits == 3:
@@ -1059,7 +1121,7 @@ def _ada_rows(target: Target, fmt: Format, kind: LayerKind) -> KernelPlan:
     if why := _ada_refusal(target, fmt, kind):
         raise Refused(f"{fmt.name} {kind} on {target.arch} vLLM {target.vllm}: {why}")
     if fmt.act == "int8_token":
-        return _INT8_W8A8
+        return _int8_act_plan(fmt, kind)
     if fmt.weight_type == "fp8":
         return _FP8_W8A8
     if fmt.weight_bits == 3:
